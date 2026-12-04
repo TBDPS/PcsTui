@@ -36,6 +36,14 @@ pub struct UploadState {
     /// happens to have the same size and mtime.
     #[serde(default)]
     pub local_md5: String,
+    #[serde(default)]
+    pub slice_md5: String,
+    #[serde(default)]
+    pub crc32: u32,
+    /// Cached per-block MD5 list so resuming a multi-GiB upload does not have
+    /// to re-read the entire file from disk before uploading remaining parts.
+    #[serde(default)]
+    pub expected_blocks: Vec<String>,
     pub remote_path: String,
     pub upload_id: String,
     pub block_size: u64,
@@ -62,12 +70,72 @@ impl UploadState {
             local_size,
             local_mtime,
             local_md5: local_md5.to_string(),
+            slice_md5: String::new(),
+            crc32: 0,
+            expected_blocks: Vec::new(),
             remote_path: remote.to_string(),
             upload_id,
             block_size,
             block_count,
             block_md5: vec![None; block_count],
         }
+    }
+
+    pub fn from_hashes(
+        local: &Path,
+        local_mtime: i64,
+        hashes: &FileHashes,
+        remote: &str,
+        upload_id: String,
+    ) -> Self {
+        Self {
+            version: 2,
+            local_path: local.to_string_lossy().to_string(),
+            local_size: hashes.size,
+            local_mtime,
+            local_md5: hashes.md5.clone(),
+            slice_md5: hashes.slice_md5.clone(),
+            crc32: hashes.crc32,
+            expected_blocks: hashes.blocks.clone(),
+            remote_path: remote.to_string(),
+            upload_id,
+            block_size: hashes.block_size,
+            block_count: hashes.blocks.len(),
+            block_md5: vec![None; hashes.blocks.len()],
+        }
+    }
+
+    /// Reconstruct [`FileHashes`] from a persisted resume checkpoint when the
+    /// local file metadata (`path`, `size`, `mtime`) and `block_size` match.
+    pub fn cached_hashes(
+        &self,
+        local: &Path,
+        size: u64,
+        mtime: i64,
+        remote: &str,
+        expected_block_size: u64,
+    ) -> Option<FileHashes> {
+        if self.version != 2
+            || self.local_path != local.to_string_lossy()
+            || self.local_size != size
+            || self.local_mtime != mtime
+            || self.remote_path != remote
+            || self.block_size != expected_block_size
+            || self.local_md5.is_empty()
+            || self.slice_md5.is_empty()
+            || self.expected_blocks.len() != self.block_count
+            || self.block_md5.len() != self.block_count
+        {
+            return None;
+        }
+        Some(FileHashes {
+            size,
+            md5: self.local_md5.clone(),
+            slice_md5: self.slice_md5.clone(),
+            crc32: self.crc32,
+            block_size: self.block_size,
+            blocks: self.expected_blocks.clone(),
+        })
     }
 
     pub fn matches(
@@ -92,6 +160,24 @@ impl UploadState {
             .iter()
             .filter(|value| value.is_some())
             .count()
+    }
+
+    /// Whether the referenced local file no longer exists or has changed size/mtime.
+    pub fn is_orphaned(&self) -> bool {
+        let path = Path::new(&self.local_path);
+        let Ok(meta) = std::fs::metadata(path) else {
+            return true;
+        };
+        if !meta.is_file() || meta.len() != self.local_size {
+            return true;
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        mtime != self.local_mtime
     }
 }
 
@@ -266,19 +352,31 @@ pub async fn upload_one(
         .unwrap_or_else(|| "upload.bin".to_string());
     let remote_path = remote_join(request.remote_dir, &file_name);
 
+    let state_file = state_path(request.state_dir, request.local, &remote_path, size, mtime);
+    let expected_block_size = block_size_for(size, options.chunk_mib);
+    let loaded_state = load_state(&state_file);
+
     reporter.ensure_total(size, 1);
-    reporter.set_status(TransferStatus::Hashing, "正在计算 MD5 / CRC32");
-    let local = request.local.to_path_buf();
-    let chunk_mib = options.chunk_mib;
-    let cancel_hash = cancel.clone();
-    let hashes = tokio::task::spawn_blocking(move || {
-        hash_file_cancellable(&local, chunk_mib, &cancel_hash)
-    })
-    .await
-    .context("校验和任务失败")??;
-    if cancel.is_cancelled() {
-        bail!("上传已取消");
-    }
+    let hashes = if let Some(cached) = loaded_state.as_ref().and_then(|st| {
+        st.cached_hashes(request.local, size, mtime, &remote_path, expected_block_size)
+    }) {
+        reporter.set_status(TransferStatus::Running, "已复用断点校验缓存");
+        cached
+    } else {
+        reporter.set_status(TransferStatus::Hashing, "正在计算 MD5 / CRC32");
+        let local = request.local.to_path_buf();
+        let chunk_mib = options.chunk_mib;
+        let cancel_hash = cancel.clone();
+        let computed = tokio::task::spawn_blocking(move || {
+            hash_file_cancellable(&local, chunk_mib, &cancel_hash)
+        })
+        .await
+        .context("校验和任务失败")??;
+        if cancel.is_cancelled() {
+            bail!("上传已取消");
+        }
+        computed
+    };
 
     reporter.set_status(
         TransferStatus::Running,
@@ -289,8 +387,7 @@ pub async fn upload_one(
         ),
     );
 
-    let state_file = state_path(request.state_dir, request.local, &remote_path, size, mtime);
-    let mut state = load_state(&state_file)
+    let mut state = loaded_state
         .filter(|state| state.matches(request.local, size, mtime, &hashes.md5, &remote_path));
     if let Some(existing) = state.as_ref() {
         if existing.block_size != hashes.block_size || existing.block_count != hashes.blocks.len() {
@@ -327,15 +424,12 @@ pub async fn upload_one(
                     response.return_type
                 );
             }
-            let new_state = UploadState::new(
+            let new_state = UploadState::from_hashes(
                 request.local,
-                size,
                 mtime,
-                &hashes.md5,
+                &hashes,
                 &remote_path,
                 response.upload_id.clone(),
-                hashes.block_size,
-                hashes.blocks.len(),
             );
             save_state(&state_file, &new_state)?;
             state = Some(new_state);
@@ -348,17 +442,19 @@ pub async fn upload_one(
     }
 
     let mut state = state.unwrap_or_else(|| {
-        UploadState::new(
+        UploadState::from_hashes(
             request.local,
-            size,
             mtime,
-            &hashes.md5,
+            &hashes,
             &remote_path,
             upload_id.clone(),
-            hashes.block_size,
-            hashes.blocks.len(),
         )
     });
+    if state.expected_blocks.is_empty() {
+        state.slice_md5 = hashes.slice_md5.clone();
+        state.crc32 = hashes.crc32;
+        state.expected_blocks = hashes.blocks.clone();
+    }
     state.upload_id = upload_id.clone();
 
     // Blocks that were confirmed in an earlier run count as progress.
@@ -393,16 +489,37 @@ pub async fn upload_one(
             if cancel.is_cancelled() {
                 bail!("上传已取消");
             }
-            let uploaded = client
-                .upload_part(
-                    &upload_id,
-                    &remote_path,
-                    index,
-                    offset,
-                    request.local,
-                    length,
-                )
-                .await;
+            let sent_in_part = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let sent_hook = sent_in_part.clone();
+            let mut upload_fut = std::pin::pin!(client.upload_part_with_progress(
+                &upload_id,
+                &remote_path,
+                index,
+                offset,
+                request.local,
+                length,
+                move |n| {
+                    sent_hook.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                },
+            ));
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let total_blocks = hashes.blocks.len();
+            let uploaded = loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => bail!("上传已取消"),
+                    res = &mut upload_fut => break res,
+                    _ = tick.tick() => {
+                        let partial = sent_in_part.load(std::sync::atomic::Ordering::Relaxed).min(length);
+                        if partial > 0 {
+                            reporter.update(
+                                done.saturating_add(partial),
+                                format!("正在上传分片 {}/{}", index + 1, total_blocks),
+                            );
+                        }
+                    }
+                }
+            };
             let md5 = match uploaded {
                 Ok(md5) => md5,
                 Err(err) => {
@@ -747,5 +864,42 @@ mod tests {
                 .any(|(_, dir, _)| dir == "/apps/bypy/saved/album/sub")
         );
         assert!(plan.iter().any(|(path, _, _)| path.ends_with("a.txt")));
+    }
+
+    #[test]
+    fn upload_state_caches_hashes_and_detects_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("payload.bin");
+        std::fs::write(&local, b"cached upload body").unwrap();
+        let meta = std::fs::metadata(&local).unwrap();
+        let mtime = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let hashes = hash_file(&local, 0).unwrap();
+        let state = UploadState::from_hashes(&local, mtime, &hashes, "/r/payload.bin", "u1".into());
+        let state_file = dir.path().join("u1.json");
+        save_state(&state_file, &state).unwrap();
+
+        let loaded = load_state(&state_file).unwrap();
+        assert!(!loaded.is_orphaned());
+        let cached = loaded
+            .cached_hashes(&local, hashes.size, mtime, "/r/payload.bin", hashes.block_size)
+            .expect("cached hashes should be reused");
+        assert_eq!(cached.md5, hashes.md5);
+        assert_eq!(cached.slice_md5, hashes.slice_md5);
+        assert_eq!(cached.crc32, hashes.crc32);
+        assert_eq!(cached.blocks, hashes.blocks);
+
+        // Changing block size invalidates cached hashes.
+        assert!(loaded
+            .cached_hashes(&local, hashes.size, mtime, "/r/payload.bin", hashes.block_size * 2)
+            .is_none());
+
+        // Removing the local source marks the state as orphaned.
+        std::fs::remove_file(&local).unwrap();
+        assert!(loaded.is_orphaned());
     }
 }

@@ -539,6 +539,10 @@ fn draw_config_panel(frame: &mut Frame, area: Rect, app: &App, panel: &ConfigPan
             Span::styled("  远程目录: ", Style::default().fg(MUTED)),
             Span::raw(app.config.file.last_remote_dir.clone()),
         ]),
+        Line::from(vec![
+            Span::styled("日志文件", Style::default().fg(MUTED)),
+            Span::raw(app.config.paths.log_file.display().to_string()),
+        ]),
         Line::from(""),
         Line::from(Span::styled(
             "本地检查",

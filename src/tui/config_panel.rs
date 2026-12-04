@@ -146,6 +146,7 @@ mod tests {
             tmp_dir: root.join("tmp"),
             upload_state_dir: root.join("config/upload-state"),
             queue_file: root.join("config/queue.json"),
+            log_file: root.join("config/logs/pcstui.log"),
         }
     }
 

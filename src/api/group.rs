@@ -239,10 +239,6 @@ pub async fn list_group_dir(
     fs_id: u64,
     dir: &str,
 ) -> Result<Vec<RemoteItem>, ApiError> {
-    let items = fetch_group_dir_shareinfo(client, gid, from_uk, msg_id, fs_id, None).await?;
-    if !items.is_empty() {
-        return Ok(items);
-    }
     let normalized = normalize_remote(dir);
     if normalized != "/" {
         let with_dir =
@@ -251,6 +247,10 @@ pub async fn list_group_dir(
         if !with_dir.is_empty() {
             return Ok(with_dir);
         }
+    }
+    let items = fetch_group_dir_shareinfo(client, gid, from_uk, msg_id, fs_id, None).await?;
+    if !items.is_empty() {
+        return Ok(items);
     }
     // Fallback to `/mbox/msg/sessioninfo` for older group share variants.
     fetch_group_dir_sessioninfo(client, gid, from_uk, msg_id, fs_id, &normalized).await

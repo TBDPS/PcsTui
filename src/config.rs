@@ -21,6 +21,7 @@ pub struct Paths {
     pub tmp_dir: PathBuf,
     pub upload_state_dir: PathBuf,
     pub queue_file: PathBuf,
+    pub log_file: PathBuf,
 }
 
 impl Paths {
@@ -56,6 +57,7 @@ impl Paths {
         });
         let upload_state_dir = config_dir.join("upload-state");
         let queue_file = config_dir.join("queue.json");
+        let log_file = config_dir.join("logs").join("pcstui.log");
         Self {
             root,
             config_dir,
@@ -64,6 +66,7 @@ impl Paths {
             tmp_dir,
             upload_state_dir,
             queue_file,
+            log_file,
         }
     }
 }
@@ -74,17 +77,30 @@ fn env_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn is_system_bin_root(root: &Path) -> bool {
+    root == Path::new("/usr")
+        || root == Path::new("/usr/local")
+        || root == Path::new("/opt/homebrew")
+        || root.starts_with("/nix/store")
+        || root.starts_with("/snap")
+        || root.ends_with(".local")
+        || root.ends_with(".cargo")
+        || root.ends_with("scoop")
+}
+
 fn is_system_install() -> bool {
     if let Ok(exe) = env::current_exe() {
         let exe = fs::canonicalize(&exe).unwrap_or(exe);
         if let Some(parent) = exe.parent() {
             if parent.file_name().and_then(|n| n.to_str()) == Some("bin") {
                 if let Some(root) = parent.parent() {
-                    return root == Path::new("/usr")
-                        || root == Path::new("/usr/local")
-                        || root.ends_with(".local")
-                        || root.ends_with(".cargo");
+                    if is_system_bin_root(root) {
+                        return true;
+                    }
                 }
+            }
+            if parent.starts_with("/usr/") || parent.starts_with("/nix/store") {
+                return true;
             }
         }
     }
@@ -93,8 +109,14 @@ fn is_system_install() -> bool {
 
 fn xdg_config_dir() -> PathBuf {
     if let Some(config_home) = env_path("XDG_CONFIG_HOME") {
-        config_home.join("pcstui")
-    } else if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        return config_home.join("pcstui");
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(appdata) = env_path("APPDATA") {
+        return appdata.join("pcstui");
+    }
+    let home = home_dir();
+    if home != Path::new(".") {
         home.join(".config").join("pcstui")
     } else {
         PathBuf::from("config")
@@ -102,7 +124,8 @@ fn xdg_config_dir() -> PathBuf {
 }
 
 fn xdg_download_dir() -> PathBuf {
-    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+    let home = home_dir();
+    if home != Path::new(".") {
         let dl = home.join("Downloads");
         if dl.is_dir() {
             return dl;
@@ -126,27 +149,26 @@ pub fn project_root() -> PathBuf {
     if let Ok(exe) = env::current_exe() {
         let exe = fs::canonicalize(&exe).unwrap_or(exe);
         if let Some(parent) = exe.parent() {
-            if let Some(target) = parent.parent() {
-                if target.file_name().and_then(|n| n.to_str()) == Some("target") {
-                    if let Some(root) = target.parent() {
-                        return root.to_path_buf();
+            // Support both `target/release/pcstui` and `target/<triple>/release/pcstui`.
+            for ancestor in parent.ancestors().take(3) {
+                if ancestor.file_name().and_then(|n| n.to_str()) == Some("target") {
+                    if let Some(root) = ancestor.parent() {
+                        if root.join("Cargo.toml").is_file() {
+                            return root.to_path_buf();
+                        }
                     }
                 }
             }
             if parent.file_name().and_then(|n| n.to_str()) == Some("bin") {
                 if let Some(root) = parent.parent() {
-                    let is_system_bin = root == Path::new("/usr")
-                        || root == Path::new("/usr/local")
-                        || root.ends_with(".local")
-                        || root.ends_with(".cargo");
-                    if !is_system_bin {
+                    if !is_system_bin_root(root) {
                         return root.to_path_buf();
                     }
                 }
             }
-            // A standalone binary in an arbitrary directory owns its config
-            // and downloads next to itself.
-            if parent.join("Cargo.toml").is_file() {
+            // A standalone binary in a writable directory owns its config and
+            // downloads next to itself (portable layout).
+            if parent.join("Cargo.toml").is_file() || parent.join("config").is_dir() {
                 return parent.to_path_buf();
             }
         }
@@ -392,6 +414,7 @@ impl RuntimeConfig {
                 paths.config_dir = parent.to_path_buf();
                 paths.upload_state_dir = parent.join("upload-state");
                 paths.queue_file = parent.join("queue.json");
+                paths.log_file = parent.join("logs").join("pcstui.log");
             }
         }
         Self::load_paths(paths)
@@ -711,8 +734,15 @@ pub fn normalize_secret(value: &str, key: &str) -> Result<String> {
 /// BDUSS/STOKEN pair. This is what both the CLI prompt and the TUI login form
 /// use, so pasting a browser cookie works without manual splitting.
 pub fn parse_cookie_input(raw: &str) -> (Option<String>, Option<String>) {
+    let (bduss, stoken, _) = parse_cookie_bundle(raw);
+    (bduss, stoken)
+}
+
+/// Like [`parse_cookie_input`], additionally extracting `BAIDUID` when present.
+pub fn parse_cookie_bundle(raw: &str) -> (Option<String>, Option<String>, Option<String>) {
     let mut bduss = None;
     let mut stoken = None;
+    let mut baiduid = None;
     for part in raw.split(';') {
         let part = part.trim();
         if part.is_empty() {
@@ -724,8 +754,17 @@ pub fn parse_cookie_input(raw: &str) -> (Option<String>, Option<String>) {
                 continue;
             }
             match key.trim().to_ascii_uppercase().as_str() {
-                "BDUSS" => bduss = Some(value.to_string()),
+                "BDUSS" | "BDUSS_BFESS"
+                    if bduss.is_none() || key.trim().eq_ignore_ascii_case("BDUSS") =>
+                {
+                    bduss = Some(value.to_string());
+                }
                 "STOKEN" => stoken = Some(value.to_string()),
+                "BAIDUID" | "BAIDUID_BFESS"
+                    if baiduid.is_none() || key.trim().eq_ignore_ascii_case("BAIDUID") =>
+                {
+                    baiduid = Some(value.to_string());
+                }
                 _ => {}
             }
         }
@@ -741,7 +780,7 @@ pub fn parse_cookie_input(raw: &str) -> (Option<String>, Option<String>) {
             bduss = Some(value.to_string());
         }
     }
-    (bduss, stoken)
+    (bduss, stoken, baiduid)
 }
 
 pub fn expand_tilde(path: &Path) -> PathBuf {
@@ -749,15 +788,15 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
     if text == "~" {
         return home_dir();
     }
-    if let Some(rest) = text.strip_prefix("~/") {
+    if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
         return home_dir().join(rest);
     }
     path.to_path_buf()
 }
 
 pub fn home_dir() -> PathBuf {
-    env::var_os("HOME")
-        .map(PathBuf::from)
+    env_path("HOME")
+        .or_else(|| env_path("USERPROFILE"))
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
@@ -803,6 +842,7 @@ mod tests {
             tmp_dir: root.join("tmp"),
             upload_state_dir: root.join("config/upload-state"),
             queue_file: root.join("config/queue.json"),
+            log_file: root.join("config/logs/pcstui.log"),
         }
     }
 

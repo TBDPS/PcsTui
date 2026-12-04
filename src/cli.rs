@@ -9,7 +9,9 @@ use crate::api::BaiduClient;
 use crate::api::models::{
     format_bytes, format_speed, format_timestamp, remote_join, remote_parent,
 };
-use crate::config::{Account, RuntimeConfig, expand_tilde, normalize_secret, parse_cookie_input};
+use crate::config::{
+    Account, RuntimeConfig, expand_tilde, normalize_secret, parse_cookie_bundle, parse_cookie_input,
+};
 use crate::transfer::download::{download_plan, plan_download};
 use crate::transfer::types::{
     Direction, DownloadOptions, ProgressFn, ProgressReporter, TransferProgress, TransferStatus,
@@ -26,8 +28,12 @@ use crate::transfer::upload::{UploadRequest, ensure_remote_dir, plan_upload, upl
 )]
 pub struct Cli {
     /// 使用指定配置文件（默认 <项目>/config/pcstui.json）
-    #[arg(long, global = true, value_name = "FILE")]
+    #[arg(short = 'c', long, global = true, value_name = "FILE")]
     pub config: Option<PathBuf>,
+
+    /// 输出详细调试日志（TUI 写入 pcstui.log，CLI 输出到 stderr）
+    #[arg(short = 'v', long, global = true)]
+    pub verbose: bool,
 
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -136,8 +142,11 @@ pub enum Command {
     },
     /// 诊断配置、权限、网络与 API
     Doctor,
-    /// 登录并保存凭据（支持浏览器 Cookie；不实现密码/验证码登录）
+    /// 登录并保存凭据（支持终端二维码扫码、浏览器 Cookie 或导入配置）
     Login {
+        /// 直接在终端渲染二维码扫码登录（适合无 TUI / SSH 场景）
+        #[arg(long)]
+        qr: bool,
         /// 从已保存的 pcstui.json 导入账号（换机或恢复备份）
         #[arg(long, value_name = "FILE")]
         from_config: Option<PathBuf>,
@@ -162,6 +171,31 @@ pub enum Command {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// 查看或清理运行日志
+    Log {
+        /// 显示最后 N 行日志
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: usize,
+        /// 仅打印日志文件路径
+        #[arg(long)]
+        path: bool,
+        /// 清空当前日志文件
+        #[arg(long)]
+        clear: bool,
+    },
+    /// 查看或清理本地断点与临时缓存
+    Cache {
+        #[command(subcommand)]
+        action: Option<CacheAction>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Subcommand)]
+pub enum CacheAction {
+    /// 查看上传断点、下载临时文件与日志占用（默认）
+    Status,
+    /// 清理已失效的孤儿上传断点、临时二维码与历史归档日志
+    Clean,
 }
 
 #[derive(Debug, Subcommand)]
@@ -189,7 +223,23 @@ pub enum ConfigAction {
 
 pub async fn run(cli: Cli) -> Result<()> {
     let config = RuntimeConfig::load_from(cli.config.clone())?;
-    match cli.command.unwrap_or(Command::Tui) {
+    let cmd = cli.command.unwrap_or(Command::Tui);
+    let enters_tui = matches!(cmd, Command::Tui)
+        || matches!(
+            &cmd,
+            Command::Login {
+                qr: false,
+                from_config: None,
+                cookie: None,
+                bduss: None,
+                stoken: None,
+                uid: None,
+                name: None,
+            } if std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+        );
+    init_tracing(&config, cli.verbose, enters_tui);
+
+    match cmd {
         Command::Tui => {
             let _lock = crate::lock::InstanceLock::try_acquire(&config.paths.config_dir, "tui")?;
             crate::tui::run(config).await
@@ -251,6 +301,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         } => group_ls(config, gid, msg_id, from_uk, fs_id, &dir).await,
         Command::Doctor => doctor(config).await,
         Command::Login {
+            qr,
             from_config,
             cookie,
             bduss,
@@ -260,7 +311,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         } => {
             let _lock =
                 crate::lock::InstanceLock::try_acquire(&config.paths.config_dir, "cli-login")?;
-            login(config, from_config, cookie, bduss, stoken, uid, name).await
+            login(config, qr, from_config, cookie, bduss, stoken, uid, name).await
         }
         Command::Config {
             action: ConfigAction::Import { path },
@@ -280,8 +331,93 @@ pub async fn run(cli: Cli) -> Result<()> {
             )?;
             config_command(config, ConfigAction::Init).await
         }
+        Command::Config {
+            action: ConfigAction::SetDownloadDir { path },
+        } => {
+            let _lock =
+                crate::lock::InstanceLock::try_acquire(&config.paths.config_dir, "cli-config-set")?;
+            config_command(config, ConfigAction::SetDownloadDir { path }).await
+        }
+        Command::Config {
+            action: ConfigAction::SetRemoteDir { path },
+        } => {
+            let _lock =
+                crate::lock::InstanceLock::try_acquire(&config.paths.config_dir, "cli-config-set")?;
+            config_command(config, ConfigAction::SetRemoteDir { path }).await
+        }
         Command::Config { action } => config_command(config, action).await,
+        Command::Log { lines, path, clear } => log_command(config, lines, path, clear),
+        Command::Cache { action } => {
+            let act = action.unwrap_or(CacheAction::Status);
+            if matches!(act, CacheAction::Clean) {
+                let _lock = crate::lock::InstanceLock::try_acquire(
+                    &config.paths.config_dir,
+                    "cli-cache-clean",
+                )?;
+                cache_command(config, act)
+            } else {
+                cache_command(config, act)
+            }
+        }
     }
+}
+
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+fn init_tracing(config: &RuntimeConfig, verbose: bool, to_file: bool) {
+    let default_level = if verbose {
+        "debug"
+    } else if to_file {
+        "info"
+    } else {
+        "warn"
+    };
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level));
+
+    if to_file {
+        if let Some(file) = open_private_log_file(&config.paths.log_file) {
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .try_init()
+                .ok();
+            return;
+        }
+        // Never fall back to stderr inside TUI mode (would corrupt alternate screen).
+        return;
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init()
+        .ok();
+}
+
+fn open_private_log_file(path: &Path) -> Option<std::fs::File> {
+    let parent = path.parent()?;
+    std::fs::create_dir_all(parent).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > MAX_LOG_BYTES {
+            let rotated = PathBuf::from(format!("{}.1", path.display()));
+            let _ = std::fs::rename(path, rotated);
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).ok()
 }
 
 fn client(config: &RuntimeConfig) -> Result<BaiduClient> {
@@ -705,8 +841,10 @@ async fn group_ls(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn login(
     mut config: RuntimeConfig,
+    qr: bool,
     from_config: Option<PathBuf>,
     cookie: Option<String>,
     bduss: Option<String>,
@@ -714,6 +852,9 @@ async fn login(
     uid: Option<u64>,
     name: Option<String>,
 ) -> Result<()> {
+    if qr {
+        return login_qr_cli(config).await;
+    }
     if let Some(path) = from_config {
         let path = expand_tilde(&path);
         // Adopt in memory first: a failed online check must not replace the
@@ -763,18 +904,22 @@ async fn login(
 
     let mut bduss = bduss.unwrap_or_default();
     let mut stoken = stoken.unwrap_or_default();
+    let mut baiduid = String::new();
     if let Some(cookie) = cookie {
-        let (cookie_bduss, cookie_stoken) = parse_cookie_input(&cookie);
+        let (cookie_bduss, cookie_stoken, cookie_baiduid) = parse_cookie_bundle(&cookie);
         if bduss.trim().is_empty() {
             bduss = cookie_bduss.unwrap_or_default();
         }
         if stoken.trim().is_empty() {
             stoken = cookie_stoken.unwrap_or_default();
         }
+        if let Some(bid) = cookie_baiduid {
+            baiduid = bid;
+        }
     }
 
     // A pasted full cookie in either field is common; split it before use.
-    let (parsed_bduss, parsed_stoken) = parse_cookie_input(&bduss);
+    let (parsed_bduss, parsed_stoken, parsed_baiduid) = parse_cookie_bundle(&bduss);
     if let Some(value) = parsed_bduss {
         bduss = value;
     }
@@ -783,16 +928,26 @@ async fn login(
             stoken = value;
         }
     }
+    if baiduid.is_empty() {
+        if let Some(bid) = parsed_baiduid {
+            baiduid = bid;
+        }
+    }
 
     if bduss.trim().is_empty() {
         bduss = read_prompt("BDUSS", true)?;
-        let (parsed_bduss, parsed_stoken) = parse_cookie_input(&bduss);
+        let (parsed_bduss, parsed_stoken, parsed_baiduid) = parse_cookie_bundle(&bduss);
         if let Some(value) = parsed_bduss {
             bduss = value;
         }
         if stoken.trim().is_empty() {
             if let Some(value) = parsed_stoken {
                 stoken = value;
+            }
+        }
+        if baiduid.is_empty() {
+            if let Some(bid) = parsed_baiduid {
+                baiduid = bid;
             }
         }
     }
@@ -810,13 +965,79 @@ async fn login(
         name: name.unwrap_or_default(),
         bduss,
         stoken,
-        baiduid: String::new(),
+        baiduid,
         access_token: String::new(),
     };
     config.set_account(account);
     config.save()?;
     println!("凭据已保存: {}", config.paths.config_file.display());
     verify_login(config).await
+}
+
+async fn login_qr_cli(mut config: RuntimeConfig) -> Result<()> {
+    use crate::api::qr_login::{QrLoginClient, QrPollStatus, cleanup_qr_png};
+
+    let mut qr_client = QrLoginClient::new(Some(&config.file.user_agent))?;
+    println!("正在获取百度网盘登录二维码…");
+    let session = qr_client
+        .request_qr_session(Some(&config.paths.tmp_dir))
+        .await?;
+    println!("\n{}", session.matrix.render_ansi(2));
+    println!("请使用手机「百度」或「百度网盘」App 扫描上方二维码并确认登录（按 Ctrl+C 取消）");
+    if let Some(png) = &session.png_path {
+        println!("备用二维码图片: {}", png.display());
+    }
+
+    let mut scanned_notified = false;
+    let ticket = loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                cleanup_qr_png(session.png_path.as_deref());
+                bail!("已取消扫码登录");
+            }
+            poll = qr_client.poll_once(&session) => match poll? {
+                QrPollStatus::Waiting => {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+                QrPollStatus::Scanned => {
+                    if !scanned_notified {
+                        println!("✓ 已扫码，请在手机端点击确认登录…");
+                        scanned_notified = true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+                QrPollStatus::Expired => {
+                    cleanup_qr_png(session.png_path.as_deref());
+                    bail!("二维码已过期，请重新运行 `pcstui login --qr`");
+                }
+                QrPollStatus::Confirmed { ticket } => break ticket,
+            }
+        }
+    };
+
+    println!("手机已确认，正在换取凭据并在线验证…");
+    let account = qr_client.exchange_ticket(&session, &ticket).await?;
+    cleanup_qr_png(session.png_path.as_deref());
+
+    config.set_account(account);
+    let client = client(&config)?;
+    let user = client
+        .whoami()
+        .await
+        .map_err(|err| anyhow!("扫码登录在线验证失败: {err}"))?;
+    if let Some(account) = config.file.account.as_mut() {
+        account.uid = user.uk;
+        if account.name.is_empty() {
+            account.name = user.best_name().to_string();
+        }
+    }
+    let backup = config.save_with_backup()?;
+    println!("扫码登录成功: {}", config.redacted_summary());
+    println!("配置文件: {}", config.paths.config_file.display());
+    if let Some(backup) = backup {
+        println!("旧配置已备份: {}", backup.display());
+    }
+    Ok(())
 }
 
 /// Validate the saved account and enrich it with the online name/UID. The
@@ -903,6 +1124,7 @@ async fn config_command(config: RuntimeConfig, action: ConfigAction) -> Result<(
             println!("临时目录: {}", config.paths.tmp_dir.display());
             println!("队列文件: {}", config.paths.queue_file.display());
             println!("上传断点: {}", config.paths.upload_state_dir.display());
+            println!("日志文件: {}", config.paths.log_file.display());
             println!("远程目录: {}", config.file.last_remote_dir);
             println!("账号: {}", config.redacted_summary());
             println!("app_id: {}", config.file.app_id);
@@ -1125,9 +1347,14 @@ fn headless_callback() -> ProgressFn {
         let terminal = progress.status.is_terminal();
         let mut stderr = std::io::stderr().lock();
         if terminal {
+            let prefix = if std::io::stderr().is_terminal() {
+                "\r\x1b[2K"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 stderr,
-                "\r[{}] {} — {}",
+                "{prefix}[{}] {} — {}",
                 progress.direction.label(),
                 progress.name,
                 progress.message
@@ -1169,6 +1396,133 @@ pub fn default_remote_for(local: &Path, remote_dir: &str) -> String {
         .map(|value| value.to_string_lossy().to_string())
         .unwrap_or_else(|| "upload".to_string());
     remote_join(remote_dir, &name)
+}
+
+fn log_command(config: RuntimeConfig, lines: usize, path_only: bool, clear: bool) -> Result<()> {
+    let log_path = &config.paths.log_file;
+    if path_only {
+        println!("{}", log_path.display());
+        return Ok(());
+    }
+    if clear {
+        let mut removed = 0usize;
+        if log_path.is_file() && std::fs::remove_file(log_path).is_ok() {
+            removed += 1;
+        }
+        let rotated = PathBuf::from(format!("{}.1", log_path.display()));
+        if rotated.is_file() && std::fs::remove_file(rotated).is_ok() {
+            removed += 1;
+        }
+        println!("已清理 {removed} 个日志文件（{}）", log_path.display());
+        return Ok(());
+    }
+    if !log_path.is_file() {
+        println!("暂无日志文件: {}", log_path.display());
+        println!("提示：运行 TUI 或使用 `pcstui -v ...` 时会自动写入日志。");
+        return Ok(());
+    }
+    let content = std::fs::read_to_string(log_path)?;
+    let all_lines: Vec<&str> = content.lines().collect();
+    let start = all_lines.len().saturating_sub(lines);
+    println!("=== {} (最后 {} 行) ===", log_path.display(), all_lines.len() - start);
+    for line in &all_lines[start..] {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn cache_command(config: RuntimeConfig, action: CacheAction) -> Result<()> {
+    let mut upload_total = 0usize;
+    let mut upload_orphans = Vec::new();
+    let mut upload_bytes = 0u64;
+    if let Ok(entries) = std::fs::read_dir(&config.paths.upload_state_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            upload_total += 1;
+            upload_bytes += len;
+            match crate::transfer::upload::load_state(&path) {
+                Some(state) if !state.is_orphaned() => {}
+                _ => upload_orphans.push((path, len)),
+            }
+        }
+    }
+
+    let mut tmp_files = Vec::new();
+    let mut tmp_bytes = 0u64;
+    if let Ok(entries) = std::fs::read_dir(&config.paths.tmp_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                tmp_bytes += len;
+                tmp_files.push((path, len));
+            }
+        }
+    }
+
+    let rotated_log = PathBuf::from(format!("{}.1", config.paths.log_file.display()));
+    let log_bytes = std::fs::metadata(&config.paths.log_file)
+        .map(|m| m.len())
+        .unwrap_or(0)
+        + std::fs::metadata(&rotated_log).map(|m| m.len()).unwrap_or(0);
+
+    match action {
+        CacheAction::Status => {
+            println!(
+                "上传断点: {} 个（孤儿/已失效 {} 个，共 {}） @ {}",
+                upload_total,
+                upload_orphans.len(),
+                format_bytes(upload_bytes),
+                config.paths.upload_state_dir.display()
+            );
+            println!(
+                "临时文件: {} 个（共 {}） @ {}",
+                tmp_files.len(),
+                format_bytes(tmp_bytes),
+                config.paths.tmp_dir.display()
+            );
+            println!(
+                "运行日志: {} @ {}",
+                format_bytes(log_bytes),
+                config.paths.log_file.display()
+            );
+        }
+        CacheAction::Clean => {
+            let mut freed = 0u64;
+            let mut removed_states = 0usize;
+            for (path, len) in upload_orphans {
+                if std::fs::remove_file(&path).is_ok() {
+                    removed_states += 1;
+                    freed += len;
+                }
+            }
+            let mut removed_tmp = 0usize;
+            for (path, len) in tmp_files {
+                if std::fs::remove_file(&path).is_ok() {
+                    removed_tmp += 1;
+                    freed += len;
+                }
+            }
+            if rotated_log.is_file() {
+                if let Ok(meta) = std::fs::metadata(&rotated_log) {
+                    if std::fs::remove_file(&rotated_log).is_ok() {
+                        freed += meta.len();
+                    }
+                }
+            }
+            println!(
+                "清理完成：移除 {} 个失效上传断点、{} 个临时文件，释放 {}",
+                removed_states,
+                removed_tmp,
+                format_bytes(freed)
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1218,5 +1572,23 @@ mod tests {
     #[test]
     fn truncates_unicode_safely() {
         assert_eq!(truncate("一二三四五", 3), "一二…");
+    }
+
+    #[test]
+    fn cli_parses_qr_login_log_and_cache() {
+        let cli = Cli::try_parse_from(["pcstui", "-v", "login", "--qr"]).unwrap();
+        assert!(cli.verbose);
+        assert!(matches!(cli.command, Some(Command::Login { qr: true, .. })));
+
+        let cli_log = Cli::try_parse_from(["pcstui", "log", "-n", "25"]).unwrap();
+        assert!(matches!(cli_log.command, Some(Command::Log { lines: 25, .. })));
+
+        let cli_cache = Cli::try_parse_from(["pcstui", "cache", "clean"]).unwrap();
+        assert!(matches!(
+            cli_cache.command,
+            Some(Command::Cache {
+                action: Some(CacheAction::Clean)
+            })
+        ));
     }
 }

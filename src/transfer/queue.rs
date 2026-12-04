@@ -193,10 +193,14 @@ impl QueueStore {
         let data = serde_json::to_vec_pretty(&file)?;
         let tmp = PathBuf::from(format!("{}.tmp", self.path.display()));
         {
-            let mut handle = fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
+            let mut opts = fs::OpenOptions::new();
+            opts.create(true).truncate(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut handle = opts
                 .open(&tmp)
                 .with_context(|| format!("写入待办队列失败: {}", tmp.display()))?;
             handle.write_all(&data)?;

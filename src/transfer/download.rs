@@ -44,18 +44,30 @@ pub async fn plan_download(
     cwd: &str,
     base: &Path,
 ) -> Result<DownloadPlan> {
+    plan_download_cancellable(client, item, cwd, base, &CancellationToken::new()).await
+}
+
+pub async fn plan_download_cancellable(
+    client: &BaiduClient,
+    item: &RemoteItem,
+    cwd: &str,
+    base: &Path,
+    cancel: &CancellationToken,
+) -> Result<DownloadPlan> {
     let mut plan = DownloadPlan::default();
     let root_name = sanitize_component(if item.name.is_empty() {
         "download"
     } else {
         &item.name
     });
-    let root_local = base.join(root_name);
+    let root_local = base.join(&root_name);
     if !item.is_dir {
+        let mut normalized_item = item.clone();
+        normalized_item.path = item.absolute_path(cwd);
         plan.files.push(PlannedFile {
-            item: item.clone(),
+            item: normalized_item,
             local: root_local,
-            relative: item.name.clone(),
+            relative: root_name,
         });
         plan.total_bytes = item.size;
         return Ok(plan);
@@ -67,6 +79,9 @@ pub async fn plan_download(
     queue.push_back((remote_root, root_local, String::new()));
     let mut seen_dirs = std::collections::HashSet::new();
     while let Some((remote_dir, local_dir, relative)) = queue.pop_front() {
+        if cancel.is_cancelled() {
+            bail!("下载已取消");
+        }
         if !seen_dirs.insert(remote_dir.clone()) {
             continue;
         }
@@ -74,21 +89,24 @@ pub async fn plan_download(
             .list_dir(&remote_dir)
             .await
             .with_context(|| format!("列出远程目录失败: {remote_dir}"))?;
-        for entry in entries {
-            let name = sanitize_component(if entry.name.is_empty() {
+        let mut used_names = std::collections::HashSet::new();
+        for mut entry in entries {
+            let base_name = sanitize_component(if entry.name.is_empty() {
                 entry.path.rsplit('/').next().unwrap_or("unnamed")
             } else {
                 &entry.name
             });
+            let name = disambiguate_name(&base_name, &mut used_names);
             let child_local = local_dir.join(&name);
             let child_relative = if relative.is_empty() {
                 name.clone()
             } else {
                 format!("{relative}/{name}")
             };
+            let child_remote = entry.absolute_path(&remote_dir);
+            entry.path = child_remote.clone();
             if entry.is_dir {
                 plan.directories.push(child_local.clone());
-                let child_remote = entry.absolute_path(&remote_dir);
                 queue.push_back((child_remote, child_local, child_relative));
             } else {
                 plan.total_bytes = plan.total_bytes.saturating_add(entry.size);
@@ -101,6 +119,25 @@ pub async fn plan_download(
         }
     }
     Ok(plan)
+}
+
+fn disambiguate_name(base_name: &str, used: &mut std::collections::HashSet<String>) -> String {
+    if used.insert(base_name.to_string()) {
+        return base_name.to_string();
+    }
+    let (stem, ext) = match base_name.rfind('.') {
+        Some(idx) if idx > 0 => (&base_name[..idx], &base_name[idx..]),
+        _ => (base_name, ""),
+    };
+    for idx in 1..=9999 {
+        let candidate = format!("{stem} ({idx}){ext}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    let fallback = format!("{stem}-{}", uuid::Uuid::new_v4());
+    used.insert(fallback.clone());
+    fallback
 }
 
 const MULTI_THRESHOLD: u64 = 64 * 1024 * 1024;
@@ -265,7 +302,12 @@ async fn save_range_state(path: &Path, state: &RangeState) -> Result<()> {
     let data = serde_json::to_vec(state)?;
     let tmp = PathBuf::from(format!("{}.tmp", path.display()));
     {
-        let mut file = tokio::fs::File::create(&tmp)
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts
+            .open(&tmp)
             .await
             .with_context(|| format!("写入下载断点状态失败: {}", tmp.display()))?;
         file.write_all(&data)
@@ -297,6 +339,46 @@ async fn preflight_range(client: &BaiduClient, url: &url::Url) -> bool {
     }
 }
 
+/// Check whether `existing_path` already holds the exact remote file bytes.
+async fn local_file_matches_remote(
+    client: &BaiduClient,
+    item: &RemoteItem,
+    existing_path: &Path,
+    verify_md5: bool,
+) -> Result<bool> {
+    let Ok(meta) = tokio::fs::metadata(existing_path).await else {
+        return Ok(false);
+    };
+    if !meta.is_file() || meta.len() != item.size {
+        return Ok(false);
+    }
+    if item.size == 0 || !verify_md5 || !is_md5(&item.md5) {
+        return Ok(true);
+    }
+    let expected = item.md5.to_ascii_lowercase();
+    let path = existing_path.to_path_buf();
+    let actual = tokio::task::spawn_blocking(move || md5_file(&path))
+        .await
+        .context("本地文件 MD5 校验任务失败")??;
+    if actual == expected {
+        return Ok(true);
+    }
+    // Directory metadata may be the block-list MD5 for files assembled from
+    // uploaded parts. Ask the download host for the authoritative content MD5
+    // before rejecting the local file.
+    match client.content_md5(&item.path).await {
+        Ok(Some(server)) => Ok(server == actual),
+        _ => {
+            let path = existing_path.to_path_buf();
+            let candidates =
+                tokio::task::spawn_blocking(move || block_list_md5_candidates(&path))
+                    .await
+                    .context("本地分片列表 MD5 校验任务失败")??;
+            Ok(candidates.iter().any(|value| value == &expected))
+        }
+    }
+}
+
 /// Download a single file with HTTP range resume, optional multi-connection
 /// ranges, retries and MD5 checking.
 #[allow(clippy::too_many_arguments, clippy::needless_option_as_deref)]
@@ -311,36 +393,19 @@ pub async fn download_one(
     if item.is_dir {
         bail!("download_one 不接受目录: {}", item.path);
     }
-    let target = resolve_target(target, item.size, options)?;
-    if !options.overwrite
-        && item.size > 0
-        && target
-            .metadata()
-            .map(|meta| meta.is_file() && meta.len() == item.size)
-            .unwrap_or(false)
-    {
-        if options.verify_md5 && is_md5(&item.md5) {
-            let expected = item.md5.to_ascii_lowercase();
-            let path = target.clone();
-            let actual = tokio::task::spawn_blocking(move || md5_file(&path))
-                .await
-                .context("本地文件 MD5 校验任务失败")??;
-            if actual != expected {
-                // Directory metadata may be the block-list MD5 for files
-                // assembled from uploaded parts. Ask the download host for
-                // the authoritative content MD5 before rejecting the file.
-                let accepted = match client.content_md5(&item.path).await {
-                    Ok(Some(server)) => server == actual,
-                    _ => {
-                        let path = target.clone();
-                        let candidates =
-                            tokio::task::spawn_blocking(move || block_list_md5_candidates(&path))
-                                .await
-                                .context("本地分片列表 MD5 校验任务失败")??;
-                        candidates.iter().any(|value| value == &expected)
+    // Check identical-file skip BEFORE `resolve_target` renames the path.
+    // Otherwise TUI (`rename_existing=true`) would re-download every already
+    // completed file as `name (1).ext` when resuming a directory queue.
+    if !options.overwrite {
+        if let Ok(meta) = tokio::fs::metadata(target).await {
+            if meta.is_file() && meta.len() == item.size {
+                if local_file_matches_remote(client, item, target, options.verify_md5).await? {
+                    if let Some(reporter) = reporter.as_deref_mut() {
+                        reporter.update(item.size, "本地已存在且校验一致，跳过");
                     }
-                };
-                if !accepted {
+                    return Ok(item.size);
+                }
+                if !options.rename_existing {
                     bail!(
                         "本地同名文件 MD5 不一致: {}（使用 --overwrite 或 --rename）",
                         target.display()
@@ -348,11 +413,8 @@ pub async fn download_one(
                 }
             }
         }
-        if let Some(reporter) = reporter.as_deref_mut() {
-            reporter.update(item.size, "本地已存在且校验一致，跳过");
-        }
-        return Ok(item.size);
     }
+    let target = resolve_target(target, options)?;
     if let Some(parent) = target.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -450,6 +512,14 @@ pub async fn download_one(
                 }
                 MultiOutcome::Unsupported => {
                     multi_blocked = true;
+                    // Only discard `.part` when zero verified chunks exist; never
+                    // destroy already-verified resume data.
+                    let has_done = load_range_state(&state_path, item.size)
+                        .await
+                        .is_some_and(|s| s.completed_bytes() > 0);
+                    if has_done {
+                        bail!("远端直链拒绝 Range 续传（已保留已完成分片断点，请稍后重试）");
+                    }
                     let _ = tokio::fs::remove_file(&part).await;
                     remove_range_state(&state_path).await;
                     part_len = 0;
@@ -502,6 +572,12 @@ pub async fn download_one(
                     return Ok(item.size);
                 }
                 MultiOutcome::Unsupported => {
+                    let has_done = load_range_state(&state_path, item.size)
+                        .await
+                        .is_some_and(|s| s.completed_bytes() > 0);
+                    if has_done {
+                        bail!("远端直链中途停止支持 Range（已保留已完成分片断点，请稍后重试）");
+                    }
                     let _ = tokio::fs::remove_file(&part).await;
                     remove_range_state(&state_path).await;
                 }
@@ -535,6 +611,8 @@ async fn download_multi(
 ) -> Result<MultiOutcome> {
     let total = item.size;
     let state = std::sync::Arc::new(tokio::sync::Mutex::new(state));
+    let last_checkpoint =
+        std::sync::Arc::new(tokio::sync::Mutex::new(std::time::Instant::now()));
     let initial_done = state.lock().await.completed_bytes();
     let progress = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(initial_done));
     let reported = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(initial_done));
@@ -561,12 +639,13 @@ async fn download_multi(
             .map(|(index, _)| index)
             .collect()
     };
+    let total_chunks = state.lock().await.completed.len();
     let workers = options.connections.max(1).min(pending.len().max(1));
     let remote_path = item.path.clone();
     let client = client.clone();
     let url = url.clone();
-    let part = part.to_path_buf();
-    let state_path = state_path.to_path_buf();
+    let part_buf = part.to_path_buf();
+    let state_path_buf = state_path.to_path_buf();
     let cancel = cancel.clone();
     let retries = options.retries;
 
@@ -574,9 +653,10 @@ async fn download_multi(
         .map(|index| {
             let client = client.clone();
             let url = url.clone();
-            let part = part.clone();
-            let state_path = state_path.clone();
+            let part = part_buf.clone();
+            let state_path = state_path_buf.clone();
             let state = state.clone();
+            let last_checkpoint = last_checkpoint.clone();
             let progress = progress.clone();
             let reported = reported.clone();
             let reporter = reporter.clone();
@@ -617,23 +697,13 @@ async fn download_multi(
                     if status == reqwest::StatusCode::OK {
                         return Err(MultiFailure::Unsupported);
                     }
-                    // Signed download URLs can expire mid-transfer on huge files.
-                    // Refresh the link once via retry before concluding multi-range
-                    // is blocked for this account/file.
-                    if status == reqwest::StatusCode::FORBIDDEN
-                        || status == reqwest::StatusCode::UNAUTHORIZED
-                    {
-                        if attempt == 0 && retries > 0 {
-                            if !wait_for_retry_or_cancel(attempt, &cancel).await {
-                                return Err(MultiFailure::Other(anyhow!("下载已取消")));
-                            }
-                            continue;
-                        }
-                        return Err(MultiFailure::Unsupported);
-                    }
+                    // Signed download URLs can expire or hit transient rate-limiting
+                    // mid-transfer on huge files. Refresh the link across retries,
+                    // and if exhausted return a normal error so `.part` + `.state.json`
+                    // remain intact on disk instead of wiping completed chunks.
                     if status != reqwest::StatusCode::PARTIAL_CONTENT {
                         let body = response.text().await.unwrap_or_default();
-                        if attempt >= retries || !is_retryable_status(status) {
+                        if attempt >= retries || !is_retryable_download_status(status) {
                             return Err(MultiFailure::Other(anyhow!(
                                 "下载分片 {} 失败（HTTP {}）: {}",
                                 index + 1,
@@ -665,7 +735,7 @@ async fn download_multi(
                             part.display()
                         )));
                     }
-                    let mut stream = response.bytes_stream();
+                    let mut byte_stream = response.bytes_stream();
                     let mut got = 0_u64;
                     let mut chunk_hasher = Md5::new();
                     let mut stream_error = None;
@@ -673,19 +743,36 @@ async fn download_multi(
                         tokio::select! {
                             _ = cancel.cancelled() => {
                                 let _ = file.flush().await;
+                                progress.fetch_sub(got, std::sync::atomic::Ordering::Relaxed);
                                 return Err(MultiFailure::Other(anyhow!("下载已取消")));
                             }
-                            chunk = stream.next() => {
+                            chunk = byte_stream.next() => {
                                 match chunk {
-                                    Some(Ok(chunk)) => {
+                                     Some(Ok(chunk)) => {
                                         if let Err(err) = file.write_all(&chunk).await {
+                                            progress.fetch_sub(got, std::sync::atomic::Ordering::Relaxed);
                                             return Err(MultiFailure::Other(anyhow!(
                                                 "写入本地文件失败: {}: {err}",
                                                 part.display()
                                             )));
                                         }
+                                        let n = chunk.len() as u64;
                                         chunk_hasher.update(&chunk);
-                                        got = got.saturating_add(chunk.len() as u64);
+                                        got = got.saturating_add(n);
+                                        let live_done = progress.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n;
+                                        let prev = reported.fetch_max(live_done, std::sync::atomic::Ordering::Relaxed);
+                                        if live_done > prev {
+                                            if let Ok(mut rep_guard) = reporter
+                                                .as_ref()
+                                                .ok_or(())
+                                                .and_then(|r| r.try_lock().map_err(|_| ()))
+                                            {
+                                                rep_guard.update(
+                                                    live_done,
+                                                    format!("多连接下载分片 {}/{}", index + 1, total_chunks),
+                                                );
+                                            }
+                                        }
                                     }
                                     Some(Err(err)) => {
                                         stream_error = Some(err.to_string());
@@ -697,6 +784,7 @@ async fn download_multi(
                         }
                     }
                     if stream_error.is_some() || got != length {
+                        progress.fetch_sub(got, std::sync::atomic::Ordering::Relaxed);
                         if attempt >= retries {
                             return Err(MultiFailure::Other(anyhow!(
                                 "下载分片 {} 不完整（{}/{}）{}",
@@ -719,38 +807,41 @@ async fn download_multi(
                             part.display()
                         )));
                     }
-                    // Make the bytes durable before the state file claims
-                    // this chunk is complete.
-                    if let Err(err) = file.sync_data().await {
-                        return Err(MultiFailure::Other(anyhow!(
-                            "同步临时文件失败: {}: {err}",
-                            part.display()
-                        )));
+                    let chunk_md5 = hex::encode(chunk_hasher.finalize());
+                    let should_checkpoint = {
+                        let mut ts = last_checkpoint.lock().await;
+                        if ts.elapsed() >= Duration::from_millis(800) {
+                            *ts = std::time::Instant::now();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_checkpoint {
+                        let _ = file.sync_data().await;
                     }
                     drop(file);
-                    let chunk_md5 = hex::encode(chunk_hasher.finalize());
                     {
                         let mut guard = state.lock().await;
                         guard.completed[index] = true;
                         guard.chunk_md5[index] = Some(chunk_md5);
-                        if let Some((len, mtime)) = part_fingerprint(&part).await {
-                            guard.part_len = len;
-                            guard.part_mtime_ns = mtime;
-                        }
-                        if let Err(err) = save_range_state(&state_path, &guard).await {
-                            return Err(MultiFailure::Other(err));
+                        if should_checkpoint {
+                            if let Some((len, mtime)) = part_fingerprint(&part).await {
+                                guard.part_len = len;
+                                guard.part_mtime_ns = mtime;
+                            }
+                            if let Err(err) = save_range_state(&state_path, &guard).await {
+                                return Err(MultiFailure::Other(err));
+                            }
                         }
                     }
-                    let done =
-                        progress.fetch_add(length, std::sync::atomic::Ordering::Relaxed) + length;
-                    let previous = reported.fetch_max(done, std::sync::atomic::Ordering::Relaxed);
-                    if done > previous {
-                        if let Some(reporter) = &reporter {
-                            let mut reporter = reporter.lock().await;
-                            let chunks = state.lock().await.completed.len();
-                            reporter
-                                .update(done, format!("多连接下载分片 {}/{}", index + 1, chunks));
-                        }
+                    let done = progress.load(std::sync::atomic::Ordering::Relaxed);
+                    if let Some(reporter) = &reporter {
+                        let mut reporter = reporter.lock().await;
+                        reporter.update(
+                            done,
+                            format!("多连接下载分片 {}/{}", index + 1, total_chunks),
+                        );
                     }
                     return Ok(length);
                 }
@@ -762,9 +853,23 @@ async fn download_multi(
         })
         .buffer_unordered(workers);
 
-    stream
-        .try_collect::<Vec<u64>>()
-        .await
+    let outcome = stream.try_collect::<Vec<u64>>().await;
+    // Always persist any completed chunks in memory to `.part` + `.state.json`
+    // before returning (especially important on cancellation or failure).
+    {
+        let mut guard = state.lock().await;
+        if guard.completed.iter().any(|done| *done) {
+            if let Ok(file) = tokio::fs::OpenOptions::new().write(true).open(part).await {
+                let _ = file.sync_data().await;
+            }
+            if let Some((len, mtime)) = part_fingerprint(part).await {
+                guard.part_len = len;
+                guard.part_mtime_ns = mtime;
+            }
+            let _ = save_range_state(state_path, &guard).await;
+        }
+    }
+    outcome
         .map(|_| MultiOutcome::Done)
         .or_else(|err| match err {
             MultiFailure::Unsupported => Ok(MultiOutcome::Unsupported),
@@ -1140,7 +1245,7 @@ async fn finalize_download(
     Ok(())
 }
 
-fn resolve_target(target: &Path, size: u64, options: &DownloadOptions) -> Result<PathBuf> {
+fn resolve_target(target: &Path, options: &DownloadOptions) -> Result<PathBuf> {
     if !target.exists() {
         return Ok(target.to_path_buf());
     }
@@ -1149,13 +1254,6 @@ fn resolve_target(target: &Path, size: u64, options: &DownloadOptions) -> Result
     }
     if options.rename_existing {
         return Ok(unique_path(target));
-    }
-    if size > 0
-        && std::fs::metadata(target)
-            .map(|meta| meta.len() == size)
-            .unwrap_or(false)
-    {
-        return Ok(target.to_path_buf());
     }
     bail!("目标文件已存在: {}", target.display())
 }
@@ -1222,13 +1320,16 @@ pub fn md5_file(path: &Path) -> Result<String> {
 }
 
 /// The metadata MD5 produced by Baidu's `/api/create` for a file assembled
-/// from uploaded parts is `MD5(compact JSON of the block MD5 list)`. The
-/// upload block size is 4 MiB below 8 GiB, 16 MiB below 32 GiB, and 64 MiB
-/// otherwise; try the sizes that can apply to this file.
+/// from uploaded parts is `MD5(compact JSON of the block MD5 list)`. Compute
+/// all candidate block-size lists in a single sequential pass.
 fn block_list_md5_candidates(path: &Path) -> Result<Vec<String>> {
     let size = std::fs::metadata(path)
         .with_context(|| format!("读取文件大小失败: {}", path.display()))?
         .len();
+    if size == 0 {
+        let json = serde_json::to_string(&["d41d8cd98f00b204e9800998ecf8427e"])?;
+        return Ok(vec![hex::encode(Md5::digest(json.as_bytes()))]);
+    }
     let sizes: &[u64] = if size >= 32 * 1024 * 1024 * 1024 {
         &[4, 16, 64]
     } else if size >= 8 * 1024 * 1024 * 1024 {
@@ -1236,28 +1337,56 @@ fn block_list_md5_candidates(path: &Path) -> Result<Vec<String>> {
     } else {
         &[4]
     };
-    let mut candidates = Vec::with_capacity(sizes.len());
-    for block_mib in sizes {
-        let mut file = std::fs::File::open(path)
-            .with_context(|| format!("打开文件失败: {}", path.display()))?;
-        let block_size = (*block_mib * 1024 * 1024) as usize;
-        let mut buffer = vec![0_u8; block_size];
-        let mut blocks = Vec::new();
-        loop {
-            let mut filled = 0usize;
-            while filled < buffer.len() {
-                let read = file.read(&mut buffer[filled..])?;
-                if read == 0 {
-                    break;
-                }
-                filled += read;
-            }
-            if filled == 0 {
-                break;
-            }
-            blocks.push(hex::encode(Md5::digest(&buffer[..filled])));
+
+    struct BlockAccumulator {
+        block_bytes: usize,
+        filled: usize,
+        hasher: Md5,
+        blocks: Vec<String>,
+    }
+
+    let mut accs: Vec<BlockAccumulator> = sizes
+        .iter()
+        .map(|mib| BlockAccumulator {
+            block_bytes: (*mib as usize) * 1024 * 1024,
+            filled: 0,
+            hasher: Md5::new(),
+            blocks: Vec::new(),
+        })
+        .collect();
+
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("打开文件失败: {}", path.display()))?;
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
         }
-        let json = serde_json::to_string(&blocks)?;
+        let chunk = &buffer[..read];
+        for acc in &mut accs {
+            let mut offset = 0usize;
+            while offset < chunk.len() {
+                let space = acc.block_bytes - acc.filled;
+                let take = space.min(chunk.len() - offset);
+                acc.hasher.update(&chunk[offset..offset + take]);
+                acc.filled += take;
+                offset += take;
+                if acc.filled == acc.block_bytes {
+                    let digest = std::mem::take(&mut acc.hasher).finalize();
+                    acc.blocks.push(hex::encode(digest));
+                    acc.filled = 0;
+                }
+            }
+        }
+    }
+    let mut candidates = Vec::with_capacity(accs.len());
+    for mut acc in accs {
+        if acc.filled > 0 {
+            let digest = acc.hasher.finalize();
+            acc.blocks.push(hex::encode(digest));
+        }
+        let json = serde_json::to_string(&acc.blocks)?;
         candidates.push(hex::encode(Md5::digest(json.as_bytes())));
     }
     Ok(candidates)
@@ -1460,5 +1589,96 @@ mod tests {
         assert!(state.valid_for(RANGE_CHUNK));
         state.version = 1;
         assert!(!state.valid_for(RANGE_CHUNK));
+    }
+
+    #[tokio::test]
+    async fn download_one_skips_identical_file_even_when_rename_existing_is_true() {
+        use crate::config::{Account, ConfigFile, Paths, RuntimeConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("hello.txt");
+        std::fs::write(&target, b"hello").unwrap();
+
+        let config = RuntimeConfig {
+            paths: Paths {
+                root: dir.path().to_path_buf(),
+                config_dir: dir.path().join("config"),
+                config_file: dir.path().join("config/pcstui.json"),
+                download_dir: dir.path().to_path_buf(),
+                tmp_dir: dir.path().join("tmp"),
+                upload_state_dir: dir.path().join("config/upload-state"),
+                queue_file: dir.path().join("config/queue.json"),
+                log_file: dir.path().join("config/logs/pcstui.log"),
+            },
+            file: ConfigFile {
+                account: Some(Account {
+                    uid: 1,
+                    name: "t".into(),
+                    bduss: "b".into(),
+                    stoken: "s".into(),
+                    baiduid: String::new(),
+                    access_token: String::new(),
+                }),
+                ..Default::default()
+            },
+        };
+        let client = BaiduClient::new(&config).unwrap();
+        let item = RemoteItem {
+            fs_id: 100,
+            name: "hello.txt".into(),
+            path: "/hello.txt".into(),
+            size: 5,
+            md5: "5d41402abc4b2a76b9719d911017c592".into(),
+            ..Default::default()
+        };
+        let options = DownloadOptions {
+            overwrite: false,
+            rename_existing: true,
+            verify_md5: true,
+            connections: 4,
+            retries: 0,
+        };
+        let cancel = CancellationToken::new();
+        let got = download_one(&client, &item, &target, &options, &cancel, None)
+            .await
+            .unwrap();
+        assert_eq!(got, 5);
+        assert!(!dir.path().join("hello (1).txt").exists());
+
+        // Also verify 0-byte identical skip works without network access.
+        let empty = dir.path().join("empty.txt");
+        std::fs::write(&empty, b"").unwrap();
+        let empty_item = RemoteItem {
+            fs_id: 101,
+            name: "empty.txt".into(),
+            path: "/empty.txt".into(),
+            size: 0,
+            ..Default::default()
+        };
+        let got_empty = download_one(&client, &empty_item, &empty, &options, &cancel, None)
+            .await
+            .unwrap();
+        assert_eq!(got_empty, 0);
+        assert!(!dir.path().join("empty (1).txt").exists());
+    }
+
+    #[test]
+    fn block_list_md5_candidates_matches_single_pass_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.bin");
+        std::fs::write(&path, b"hello world").unwrap();
+        let hashes = crate::transfer::upload::hash_file(&path, 0).unwrap();
+        let expected_json = serde_json::to_string(&hashes.blocks).unwrap();
+        let expected = hex::encode(Md5::digest(expected_json.as_bytes()));
+        let candidates = block_list_md5_candidates(&path).unwrap();
+        assert!(candidates.contains(&expected));
+    }
+
+    #[test]
+    fn disambiguates_colliding_sanitized_names() {
+        let mut used = std::collections::HashSet::new();
+        assert_eq!(disambiguate_name("a.txt", &mut used), "a.txt");
+        assert_eq!(disambiguate_name("a.txt", &mut used), "a (1).txt");
+        assert_eq!(disambiguate_name("a.txt", &mut used), "a (2).txt");
     }
 }

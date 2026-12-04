@@ -19,11 +19,14 @@ install -m 0644 "$ROOT_DIR/assets/pcstui.svg" "$ICON_DIR/pcstui.svg"
 
 echo "==> 安装桌面启动器到 $APP_DIR/pcstui.desktop"
 if [ -n "${PCSTUI_HOME:-}" ]; then
-    EXEC_LINE="Exec=env PCSTUI_HOME=$PCSTUI_HOME $BIN_DIR/pcstui"
+    EXEC_LINE="Exec=env PCSTUI_HOME=\"$PCSTUI_HOME\" \"$BIN_DIR/pcstui\""
 else
-    EXEC_LINE="Exec=$BIN_DIR/pcstui"
+    EXEC_LINE="Exec=\"$BIN_DIR/pcstui\""
 fi
-sed "s|^Exec=.*|$EXEC_LINE|" "$ROOT_DIR/assets/pcstui.desktop" > "$APP_DIR/pcstui.desktop"
+awk -v exec_line="$EXEC_LINE" '
+    /^Exec=/ { print exec_line; next }
+    { print }
+' "$ROOT_DIR/assets/pcstui.desktop" > "$APP_DIR/pcstui.desktop"
 chmod 0644 "$APP_DIR/pcstui.desktop"
 
 if command -v update-desktop-database >/dev/null 2>&1; then

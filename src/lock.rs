@@ -38,6 +38,7 @@ impl InstanceLock {
             .with_context(|| format!("创建配置目录失败: {}", config_dir.display()))?;
 
         let lock_path = config_dir.join("pcstui.lock");
+        let info_path = config_dir.join("pcstui.lock.info");
 
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
@@ -65,13 +66,28 @@ impl InstanceLock {
                 let _ = guard.write_all(info.as_bytes());
                 let _ = guard.sync_all();
 
+                // Also write an unlocked sidecar metadata file so Windows
+                // processes (where LockFileEx prevents reading locked byte
+                // ranges) can still report the owning PID and mode.
+                let mut info_opts = OpenOptions::new();
+                info_opts.create(true).truncate(true).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    info_opts.mode(0o600);
+                }
+                if let Ok(mut info_file) = info_opts.open(&info_path) {
+                    let _ = info_file.write_all(info.as_bytes());
+                    let _ = info_file.sync_all();
+                }
+
                 Ok(Self {
                     _guard: guard,
                     path: lock_path,
                 })
             }
             Err(_) => {
-                let owner_info = read_lock_owner(&lock_path);
+                let owner_info = read_lock_owner(&info_path).or_else(|| read_lock_owner(&lock_path));
                 let message = if let Some((pid, owner_mode)) = owner_info {
                     format!(
                         "已有另一个 pcstui 实例在运行（PID: {pid}，模式: {owner_mode}）。\n\

@@ -122,9 +122,12 @@ fn decode_sekey(raw: &str) -> String {
 }
 
 fn extract_password_from_text(text: &str, url_token: &str) -> Option<String> {
+    // Strip the URL itself before scanning for markers like "pwd" so a share
+    // token such as `/s/1pwdAbCd` without an extraction code is never misread.
+    let scrubbed = text.replace(url_token, " ");
     for marker in ["提取码", "密码", "pwd"] {
-        if let Some(pos) = text.to_ascii_lowercase().find(marker) {
-            let after = &text[pos + marker.len()..];
+        if let Some(pos) = scrubbed.to_ascii_lowercase().find(marker) {
+            let after = &scrubbed[pos + marker.len()..];
             let trimmed = after.trim_start_matches(|ch: char| {
                 ch.is_whitespace() || matches!(ch, ':' | '：' | '=' | '为')
             });
@@ -434,18 +437,95 @@ pub async fn transfer_share(
         .post_form_value_with_cookie(url, "转存分享文件", &fields, extra_cookie.as_deref())
         .await
         .map_err(map_share_error)?;
+    if let Some(task_id) = value.get("task_id").and_then(value_to_u64).filter(|id| *id != 0) {
+        poll_share_task(client, &bdstoken, task_id, extra_cookie.as_deref()).await?;
+    }
     Ok(parse_transfer_result(&value, &dest))
 }
 
-fn parse_transfer_result(value: &Value, dest: &str) -> ShareTransferResult {
+async fn poll_share_task(
+    client: &BaiduClient,
+    bdstoken: &str,
+    task_id: u64,
+    extra_cookie: Option<&str>,
+) -> Result<(), ApiError> {
+    for attempt in 0..20 {
+        let mut url = Url::parse(&format!("{PAN_BASE}/share/taskquery"))?;
+        url.query_pairs_mut()
+            .append_pair("taskid", &task_id.to_string())
+            .append_pair("bdstoken", bdstoken)
+            .append_pair("channel", "chunlei")
+            .append_pair("web", "1")
+            .append_pair("app_id", "250528")
+            .append_pair("clienttype", "0");
+        let value = client
+            .post_form_value_with_cookie(url, "查询转存异步任务", &[], extra_cookie)
+            .await?;
+        let status = value
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match status {
+            "success" => return Ok(()),
+            "failed" => {
+                let task_errno = value.get("task_errno").and_then(Value::as_i64).unwrap_or(-1);
+                return Err(map_share_error(ApiError::Remote {
+                    errno: task_errno,
+                    message: format!("异步转存失败（task_errno={task_errno}）"),
+                    request_id: None,
+                    context: "查询转存异步任务".to_string(),
+                }));
+            }
+            _ => {
+                if attempt < 19 {
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_transfer_result(value: &Value, dest: &str) -> ShareTransferResult {
     let mut saved_paths = Vec::new();
-    if let Some(info) = value.get("info").and_then(Value::as_array) {
-        for entry in info {
-            if let Some(path) = entry.get("path").and_then(Value::as_str) {
-                if path.starts_with('/') {
-                    saved_paths.push(path.to_string());
+    // Web `/share/transfer` commonly reports exact saved destination paths in `extra.list[].to`.
+    if let Some(extra_list) = value
+        .get("extra")
+        .and_then(|extra| extra.get("list"))
+        .and_then(Value::as_array)
+    {
+        for entry in extra_list {
+            if let Some(to_path) = entry.get("to").and_then(Value::as_str).filter(|s| !s.is_empty())
+            {
+                let resolved = if to_path.starts_with('/') {
+                    normalize_remote(to_path)
                 } else {
-                    saved_paths.push(remote_join(dest, path));
+                    remote_join(dest, to_path)
+                };
+                if !saved_paths.contains(&resolved) {
+                    saved_paths.push(resolved);
+                }
+            }
+        }
+    }
+    if saved_paths.is_empty() {
+        if let Some(info) = value.get("info").and_then(Value::as_array) {
+            for entry in info {
+                if let Some(path) = entry
+                    .get("to")
+                    .or_else(|| entry.get("path"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let resolved = if path.starts_with('/') && path.starts_with(dest) {
+                        normalize_remote(path)
+                    } else {
+                        let base_name = path.rsplit('/').next().unwrap_or(path);
+                        remote_join(dest, base_name)
+                    };
+                    if !saved_paths.contains(&resolved) {
+                        saved_paths.push(resolved);
+                    }
                 }
             }
         }
@@ -680,6 +760,24 @@ mod tests {
 
         let s4 = parse_share_input("https://yun.baidu.com/s/1QuickTest q1w2").unwrap();
         assert_eq!(s4.pwd.as_deref(), Some("q1w2"));
+
+        // Ensure "pwd" inside the share URL token itself is not mistaken for a password.
+        let s5 = parse_share_input("https://pan.baidu.com/s/1pwdAbCdEf").unwrap();
+        assert!(s5.pwd.is_none());
+    }
+
+    #[test]
+    fn parses_transfer_result_extra_list_paths() {
+        let payload = json!({
+            "errno": 0,
+            "extra": {
+                "list": [
+                    { "from": "/src/report.pdf", "to": "/saved/report(1).pdf" }
+                ]
+            }
+        });
+        let res = parse_transfer_result(&payload, "/saved");
+        assert_eq!(res.saved_paths, vec!["/saved/report(1).pdf"]);
     }
 
     #[test]

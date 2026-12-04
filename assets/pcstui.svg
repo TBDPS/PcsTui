@@ -1,26 +1,38 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#141a21"/>
-      <stop offset="100%" stop-color="#1d2733"/>
+      <stop offset="0%" stop-color="#131c2e"/>
+      <stop offset="100%" stop-color="#0b1120"/>
     </linearGradient>
-    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#5ac8fa"/>
-      <stop offset="100%" stop-color="#3298db"/>
+    <radialGradient id="glow" cx="50%" cy="48%" r="48%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="cloud" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#bae6fd"/>
+      <stop offset="45%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.04"/>
     </linearGradient>
   </defs>
-  <rect x="8" y="8" width="112" height="112" rx="24" fill="url(#bg)" stroke="#2f4154" stroke-width="3"/>
-  <!-- Cloud silhouette -->
-  <path d="M42 54c-7.7 0-14-6-14-13.5 0-6.7 5-12.3 11.6-13.3C42.2 19.6 49.4 14 58 14c10.3 0 18.8 7.7 20 17.6 5.9.9 10.4 6 10.4 12.1 0 6.8-5.5 12.3-12.4 12.3H42z"
-        transform="translate(6 10)" fill="url(#accent)" opacity="0.95"/>
-  <!-- Dual-pane TUI frame -->
-  <rect x="24" y="70" width="36" height="34" rx="5" fill="#10151b" stroke="#5ac8fa" stroke-width="2.5"/>
-  <rect x="68" y="70" width="36" height="34" rx="5" fill="#10151b" stroke="#6edc96" stroke-width="2.5"/>
-  <!-- Pane rows -->
-  <line x1="30" y1="80" x2="54" y2="80" stroke="#5ac8fa" stroke-width="3" stroke-linecap="round"/>
-  <line x1="30" y1="88" x2="50" y2="88" stroke="#6c7a89" stroke-width="2.5" stroke-linecap="round"/>
-  <line x1="30" y1="96" x2="46" y2="96" stroke="#6c7a89" stroke-width="2.5" stroke-linecap="round"/>
-  <line x1="74" y1="80" x2="98" y2="80" stroke="#6edc96" stroke-width="3" stroke-linecap="round"/>
-  <line x1="74" y1="88" x2="94" y2="88" stroke="#6c7a89" stroke-width="2.5" stroke-linecap="round"/>
-  <line x1="74" y1="96" x2="90" y2="96" stroke="#6c7a89" stroke-width="2.5" stroke-linecap="round"/>
+
+  <!-- Rounded squircle app tile -->
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#bg)"/>
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#glow)"/>
+  <rect x="9" y="9" width="110" height="110" rx="27" fill="none" stroke="url(#rim)" stroke-width="2"/>
+
+  <!-- Optically centered minimalist cloud mark -->
+  <g transform="translate(-1.5 2.5)">
+    <path d="M38 92h53c11.6 0 21-9.2 21-20.5 0-10.3-7.8-18.8-17.9-20.2C91.2 38.4 79.8 29 66 29c-13.2 0-24.4 8.7-28 20.8C27.2 51.3 19 60.4 19 71.5 19 82.8 27.5 92 38 92z"
+          fill="url(#cloud)"/>
+
+    <!-- Clean terminal prompt (> _) carved inside the cloud -->
+    <path d="M48.5 60l11 9.5-11 9.5"
+          fill="none" stroke="#0c1526" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="66.5" y1="79" x2="83.5" y2="79"
+          stroke="#0c1526" stroke-width="6.5" stroke-linecap="round"/>
+  </g>
 </svg>

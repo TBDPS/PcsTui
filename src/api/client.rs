@@ -343,10 +343,18 @@ impl BaiduClient {
         if paths.is_empty() {
             return Ok(());
         }
+        let mut normalized_paths = Vec::with_capacity(paths.len());
+        for raw in paths {
+            let clean = normalize_remote(raw);
+            if clean == "/" {
+                return Err(ApiError::Other("拒绝删除网盘根目录 /".to_string()));
+            }
+            normalized_paths.push(clean);
+        }
         let mut url = self.pcs_url("delete")?;
         url.query_pairs_mut();
         let param = json!({
-            "list": paths.iter().map(|path| json!({"path": path})).collect::<Vec<_>>()
+            "list": normalized_paths.iter().map(|path| json!({"path": path})).collect::<Vec<_>>()
         });
         let value = self
             .post_value(url, "删除文件", Some(("param", param.to_string())))
@@ -356,29 +364,40 @@ impl BaiduClient {
     }
 
     pub async fn rename(&self, from: &str, to: &str) -> Result<(), ApiError> {
-        self.cp_mv("move", &[json!({"from": from, "to": to})], "重命名")
+        let from_clean = normalize_remote(from);
+        let to_clean = normalize_remote(to);
+        if from_clean == "/" || to_clean == "/" {
+            return Err(ApiError::Other("拒绝重命名网盘根目录 /".to_string()));
+        }
+        self.cp_mv("move", &[json!({"from": from_clean, "to": to_clean})], "重命名")
             .await
     }
 
     pub async fn move_paths(&self, paths: &[String], target_dir: &str) -> Result<(), ApiError> {
-        let list = paths
-            .iter()
-            .map(|path| {
-                let name = path.rsplit('/').next().unwrap_or(path);
-                json!({"from": path, "to": remote_join(target_dir, name)})
-            })
-            .collect::<Vec<_>>();
+        let target = normalize_remote(target_dir);
+        let mut list = Vec::with_capacity(paths.len());
+        for raw in paths {
+            let clean = normalize_remote(raw);
+            if clean == "/" {
+                return Err(ApiError::Other("拒绝移动网盘根目录 /".to_string()));
+            }
+            let name = clean.rsplit('/').next().unwrap_or(&clean);
+            list.push(json!({"from": clean, "to": remote_join(&target, name)}));
+        }
         self.cp_mv("move", &list, "移动文件").await
     }
 
     pub async fn copy_paths(&self, paths: &[String], target_dir: &str) -> Result<(), ApiError> {
-        let list = paths
-            .iter()
-            .map(|path| {
-                let name = path.rsplit('/').next().unwrap_or(path);
-                json!({"from": path, "to": remote_join(target_dir, name)})
-            })
-            .collect::<Vec<_>>();
+        let target = normalize_remote(target_dir);
+        let mut list = Vec::with_capacity(paths.len());
+        for raw in paths {
+            let clean = normalize_remote(raw);
+            if clean == "/" {
+                return Err(ApiError::Other("拒绝复制网盘根目录 /".to_string()));
+            }
+            let name = clean.rsplit('/').next().unwrap_or(&clean);
+            list.push(json!({"from": clean, "to": remote_join(&target, name)}));
+        }
         self.cp_mv("copy", &list, "复制文件").await
     }
 
@@ -592,6 +611,26 @@ impl BaiduClient {
         local: &Path,
         length: u64,
     ) -> Result<String, ApiError> {
+        self.upload_part_with_progress(upload_id, path, partseq, partoffset, local, length, |_| {})
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_part_with_progress<F>(
+        &self,
+        upload_id: &str,
+        path: &str,
+        partseq: usize,
+        partoffset: u64,
+        local: &Path,
+        length: u64,
+        mut on_bytes: F,
+    ) -> Result<String, ApiError>
+    where
+        F: FnMut(u64) + Send + Sync + 'static,
+    {
+        use futures::StreamExt;
+
         let mut upload_url = Url::parse(&format!("{PCS_BASE}/rest/2.0/pcs/superfile2"))?;
         {
             let mut query = upload_url.query_pairs_mut();
@@ -615,7 +654,11 @@ impl BaiduClient {
             .file_name()
             .map(|value| value.to_string_lossy().to_string())
             .unwrap_or_else(|| "blob".to_string());
-        let stream = ReaderStream::new(file.take(length));
+        let stream = ReaderStream::new(file.take(length)).inspect(move |item| {
+            if let Ok(bytes) = item {
+                on_bytes(bytes.len() as u64);
+            }
+        });
         let body = reqwest::Body::wrap_stream(stream);
         let part = reqwest::multipart::Part::stream_with_length(body, length)
             .file_name(file_name)
@@ -695,8 +738,28 @@ impl BaiduClient {
     }
 
     pub(crate) async fn get_value(&self, url: Url, context: &str) -> Result<Value, ApiError> {
-        let response = self.http.get(url).send().await?;
-        self.parse_response(response, context).await
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match self.http.get(url.clone()).send().await {
+                Ok(response) => {
+                    let status = response.status();
+                    if attempt < 2
+                        && (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+                    {
+                        tokio::time::sleep(Duration::from_millis(250 * (1_u64 << attempt))).await;
+                        continue;
+                    }
+                    return self.parse_response(response, context).await;
+                }
+                Err(err) => {
+                    last_err = Some(ApiError::Network(err));
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(250 * (1_u64 << attempt))).await;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ApiError::Other(format!("{context}失败"))))
     }
 
     pub(crate) async fn get_value_with_cookie(

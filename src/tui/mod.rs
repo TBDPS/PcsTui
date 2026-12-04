@@ -45,7 +45,7 @@ pub async fn run(mut config: RuntimeConfig) -> Result<()> {
 
         let mut terminal = init_terminal().context("初始化终端失败")?;
         let result = event_loop(&mut terminal, &mut app, &mut rx, &mut transfer_rx).await;
-        app.engine.cancel_all();
+        app.engine.shutdown().await;
         app.save_if_dirty();
         let restart = app.restart_requested;
         let relogin = app.relogin_requested;

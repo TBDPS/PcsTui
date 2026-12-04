@@ -829,7 +829,8 @@ impl App {
             TransferEvent::Finished(progress) => {
                 let direction = progress.direction;
                 let transfer_id = progress.id;
-                let completed = progress.status == TransferStatus::Completed;
+                let status = progress.status;
+                let completed = status == TransferStatus::Completed;
                 let message = format!(
                     "{} {}: {}",
                     direction.label(),
@@ -843,9 +844,14 @@ impl App {
                 {
                     *existing = progress;
                 }
-                if let Some(queue_id) = self.queue_ids.remove(&transfer_id) {
-                    if self.queue.remove(&queue_id) {
-                        self.save_queue();
+                // Keep `Failed` tasks in `queue.json` so relogin (`C -> r`) or
+                // restarting pcstui resumes them; remove only `Completed` or
+                // explicitly `Cancelled` tasks.
+                if matches!(status, TransferStatus::Completed | TransferStatus::Cancelled) {
+                    if let Some(queue_id) = self.queue_ids.remove(&transfer_id) {
+                        if self.queue.remove(&queue_id) {
+                            self.save_queue();
+                        }
                     }
                 }
                 if completed {
@@ -2271,6 +2277,12 @@ impl App {
             self.set_status("无法获取该任务的重试参数", true);
             return;
         };
+        // Remove any retained failed-task queue record first so `queue.add`
+        // accepts the fresh retry entry.
+        let prior_qid = self.queue_ids.remove(&progress.id);
+        if let Some(qid) = &prior_qid {
+            self.queue.remove(qid);
+        }
         let enqueued = match spec {
             QueuedTaskKind::Download {
                 item,
@@ -2307,8 +2319,17 @@ impl App {
                 true
             }
         });
+        let mut queue_dirty = false;
         for id in removed_ids {
             self.transfer_specs.remove(&id);
+            if let Some(queue_id) = self.queue_ids.remove(&id) {
+                if self.queue.remove(&queue_id) {
+                    queue_dirty = true;
+                }
+            }
+        }
+        if queue_dirty {
+            self.save_queue();
         }
         let removed = before - self.transfers.len();
         self.transfer_selected = self
@@ -2368,6 +2389,8 @@ impl App {
                 };
                 if entry.is_dir {
                     self.navigate_local(entry.path);
+                } else if self.remote.is_read_only() {
+                    self.read_only_notice();
                 } else {
                     self.upload_paths(vec![entry.path]);
                 }
@@ -2766,13 +2789,26 @@ impl App {
             self.navigate_local(entry.path);
             return;
         }
-        match std::process::Command::new("xdg-open")
+        #[cfg(target_os = "macos")]
+        let opener = "open";
+        #[cfg(target_os = "windows")]
+        let opener = "explorer";
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        let opener = "xdg-open";
+
+        match std::process::Command::new(opener)
             .arg(&entry.path)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
         {
-            Ok(_) => self.set_status(format!("已打开: {}", entry.name), false),
+            Ok(mut child) => {
+                // Reap the spawned launcher asynchronously to prevent zombie processes.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                self.set_status(format!("已打开: {}", entry.name), false);
+            }
             Err(err) => self.set_status(format!("打开失败: {err}"), true),
         }
     }
@@ -2990,6 +3026,42 @@ fn build_group_batches(
     batches
 }
 
+/// Check whether `entry_name` in `dest` matches `requested_name`, including
+/// Baidu's `ondup=newcopy` suffix (`report(1).pdf` or `report (1).pdf` before
+/// the file extension, or `folder(1)` for directories).
+pub(crate) fn matches_newcopy_name(entry_name: &str, requested_name: &str, is_dir: bool) -> bool {
+    if entry_name == requested_name {
+        return true;
+    }
+    let check_copy_suffix = |rest: &str| -> bool {
+        let rest = rest.strip_prefix(' ').unwrap_or(rest);
+        let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+            return false;
+        };
+        !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit())
+    };
+
+    if !is_dir {
+        if let Some(dot) = requested_name.rfind('.').filter(|&idx| idx > 0) {
+            let (stem, ext) = (&requested_name[..dot], &requested_name[dot..]);
+            if let Some(rest) = entry_name
+                .strip_prefix(stem)
+                .and_then(|s| s.strip_suffix(ext))
+            {
+                if check_copy_suffix(rest) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(rest) = entry_name.strip_prefix(requested_name) {
+        if check_copy_suffix(rest) {
+            return true;
+        }
+    }
+    false
+}
+
 /// After transferring share/group items into `dest`, list `dest` (retrying briefly
 /// for async backend propagation) and match the newly saved `RemoteItem`s.
 async fn resolve_saved_items(
@@ -2998,7 +3070,7 @@ async fn resolve_saved_items(
     requested: &[RemoteItem],
     saved_paths: &[String],
 ) -> Vec<RemoteItem> {
-    for attempt in 0..3 {
+    for attempt in 0..4 {
         if let Ok(entries) = client.list_dir(dest).await {
             let mut matched = Vec::new();
             if !saved_paths.is_empty() {
@@ -3008,25 +3080,29 @@ async fn resolve_saved_items(
                         .iter()
                         .find(|entry| entry.absolute_path(dest) == normalized)
                     {
-                        matched.push(found.clone());
+                        if !matched.iter().any(|m: &RemoteItem| m.fs_id == found.fs_id) {
+                            matched.push(found.clone());
+                        }
                     }
                 }
             }
-            if matched.is_empty() {
+            if matched.len() < requested.len() {
                 for req in requested {
                     let mut candidates: Vec<&RemoteItem> = entries
                         .iter()
                         .filter(|entry| {
-                            entry.name == req.name
-                                || entry.name.starts_with(&format!("{}(", req.name))
-                                || entry.name.starts_with(&format!("{} (", req.name))
+                            entry.is_dir == req.is_dir
+                                && matches_newcopy_name(&entry.name, &req.name, req.is_dir)
                         })
                         .collect();
-                    candidates.sort_by_key(|a| std::cmp::Reverse(a.mtime));
-                    if let Some(best) = candidates.first() {
-                        if !matched.iter().any(|m: &RemoteItem| m.fs_id == best.fs_id) {
-                            matched.push((*best).clone());
-                        }
+                    // Prefer the newest `(mtime, fs_id)` so `report(1).pdf` created
+                    // by `ondup=newcopy` wins over an older `report.pdf` in `dest`.
+                    candidates.sort_by_key(|a| std::cmp::Reverse((a.mtime, a.fs_id)));
+                    if let Some(best) = candidates
+                        .into_iter()
+                        .find(|cand| !matched.iter().any(|m: &RemoteItem| m.fs_id == cand.fs_id))
+                    {
+                        matched.push(best.clone());
                     }
                 }
             }
@@ -3034,7 +3110,7 @@ async fn resolve_saved_items(
                 return matched;
             }
         }
-        if attempt < 2 {
+        if attempt < 3 {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
     }
@@ -3128,6 +3204,7 @@ mod tests {
             tmp_dir: dir.path().join("tmp"),
             upload_state_dir: dir.path().join("config/upload-state"),
             queue_file: dir.path().join("config/queue.json"),
+            log_file: dir.path().join("config/logs/pcstui.log"),
         };
         let file = ConfigFile {
             account: Some(Account {
@@ -3691,5 +3768,97 @@ mod tests {
         assert_eq!(batches[0].fs_ids, vec![11]);
         assert_eq!(batches[1].msg_id, "m2");
         assert_eq!(batches[1].fs_ids, vec![22]);
+    }
+
+    #[test]
+    fn matches_baidu_newcopy_names_before_extension() {
+        assert!(matches_newcopy_name("report.pdf", "report.pdf", false));
+        assert!(matches_newcopy_name("report(1).pdf", "report.pdf", false));
+        assert!(matches_newcopy_name("report (2).pdf", "report.pdf", false));
+        assert!(!matches_newcopy_name("report(1).txt", "report.pdf", false));
+        assert!(!matches_newcopy_name("report_final.pdf", "report.pdf", false));
+        assert!(matches_newcopy_name("资料(1)", "资料", true));
+        assert!(matches_newcopy_name("资料 (3)", "资料", true));
+    }
+
+    #[tokio::test]
+    async fn failed_transfers_remain_in_queue_until_retried_or_cleared() {
+        let (mut app, dir) = test_app();
+        let item = RemoteItem {
+            fs_id: 77,
+            name: "demo.bin".to_string(),
+            path: "/demo.bin".to_string(),
+            size: 100,
+            ..Default::default()
+        };
+        let task = QueuedTask::download(
+            item.clone(),
+            "/".to_string(),
+            dir.path().to_path_buf(),
+            DownloadOptions::default(),
+        );
+        let qid = task.id.clone();
+        let spec = task.task.clone();
+        assert!(app.queue.add(task));
+        app.queue_ids.insert(10, qid.clone());
+        app.transfer_specs.insert(10, spec);
+        app.transfers.push(TransferProgress {
+            id: 10,
+            direction: Direction::Download,
+            name: "demo.bin".to_string(),
+            remote_path: "/demo.bin".to_string(),
+            local_path: dir.path().join("demo.bin"),
+            total: 100,
+            done: 0,
+            status: TransferStatus::Running,
+            speed_bps: 0.0,
+            message: String::new(),
+            files_done: 0,
+            files_total: 1,
+        });
+
+        // A Failed transfer must STAY in `queue.json` so relogin/restart resumes it.
+        app.handle_transfer(TransferEvent::Finished(TransferProgress {
+            id: 10,
+            direction: Direction::Download,
+            name: "demo.bin".to_string(),
+            remote_path: "/demo.bin".to_string(),
+            local_path: dir.path().join("demo.bin"),
+            total: 100,
+            done: 0,
+            status: TransferStatus::Failed,
+            speed_bps: 0.0,
+            message: "network error".to_string(),
+            files_done: 0,
+            files_total: 1,
+        }));
+        assert_eq!(app.queue.tasks.len(), 1);
+        assert!(app.queue_ids.contains_key(&10));
+
+        // Explicitly clearing finished transfers removes the failed item from queue too.
+        app.clear_finished_transfers();
+        assert!(app.transfers.is_empty());
+        assert!(app.queue.tasks.is_empty());
+    }
+
+    #[test]
+    fn local_enter_blocks_upload_when_remote_is_read_only() {
+        let (mut app, dir) = test_app();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, b"hi").unwrap();
+        app.local.entries = vec![LocalEntry {
+            path: file,
+            name: "note.txt".to_string(),
+            is_dir: false,
+            size: 2,
+            modified: None,
+            is_symlink: false,
+        }];
+        app.focus = Focus::Local;
+        app.remote.mode = RemoteMode::GroupList(Vec::new());
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.queue.tasks.is_empty());
+        assert!(app.status.error);
+        assert!(app.status.text.contains("只读"));
     }
 }

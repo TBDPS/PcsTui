@@ -4,7 +4,8 @@ pub mod types;
 pub mod upload;
 
 pub use download::{
-    DownloadPlan, PlannedFile, download_one, download_plan, md5_file, plan_download, unique_path,
+    DownloadPlan, PlannedFile, download_one, download_plan, md5_file, plan_download,
+    plan_download_cancellable, unique_path,
 };
 pub use queue::{QueueStore, QueuedTask, QueuedTaskKind};
 pub use types::{
@@ -17,10 +18,11 @@ pub use upload::{
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::api::BaiduClient;
@@ -35,6 +37,8 @@ pub struct TransferEngine {
     config: RuntimeConfig,
     tx: mpsc::UnboundedSender<TransferEvent>,
     cancels: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+    in_flight: Arc<AtomicUsize>,
+    idle_notify: Arc<Notify>,
     download_sem: Arc<Semaphore>,
     upload_sem: Arc<Semaphore>,
     next_id: AtomicU64,
@@ -54,6 +58,8 @@ impl TransferEngine {
                 config,
                 tx,
                 cancels: Arc::new(Mutex::new(HashMap::new())),
+                in_flight: Arc::new(AtomicUsize::new(0)),
+                idle_notify: Arc::new(Notify::new()),
                 download_sem,
                 upload_sem,
                 next_id: AtomicU64::new(1),
@@ -99,8 +105,15 @@ impl TransferEngine {
         let client = self.client.clone();
         let tx = self.tx.clone();
         let cancels = self.cancels.clone();
+        let in_flight = self.in_flight.clone();
+        let idle_notify = self.idle_notify.clone();
         let semaphore = self.download_sem.clone();
+        in_flight.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
+            let _guard = InFlightGuard {
+                in_flight,
+                idle_notify,
+            };
             let callback: ProgressFn = {
                 let tx = tx.clone();
                 Arc::new(move |progress| {
@@ -113,7 +126,13 @@ impl TransferEngine {
                 permit = semaphore.acquire_owned() => permit.ok(),
             };
             let Some(_permit) = permit else {
-                finish_job(reporter, Err(anyhow::anyhow!("下载已取消")), &tx, id);
+                finish_job(
+                    reporter,
+                    Err(anyhow::anyhow!("下载已取消")),
+                    &cancel,
+                    &tx,
+                    id,
+                );
                 if let Ok(mut guard) = cancels.lock() {
                     guard.remove(&id);
                 }
@@ -121,7 +140,9 @@ impl TransferEngine {
             };
             let result = async {
                 reporter.set_status(TransferStatus::Running, "正在规划下载");
-                let plan = plan_download(&client, &item, &cwd, &download_root).await?;
+                let plan =
+                    plan_download_cancellable(&client, &item, &cwd, &download_root, &cancel)
+                        .await?;
                 if plan.is_empty() {
                     reporter.set_totals(0, 0);
                     return Ok::<(), anyhow::Error>(());
@@ -130,7 +151,7 @@ impl TransferEngine {
                 Ok(())
             }
             .await;
-            finish_job(reporter, result, &tx, id);
+            finish_job(reporter, result, &cancel, &tx, id);
             if let Ok(mut guard) = cancels.lock() {
                 guard.remove(&id);
             }
@@ -166,9 +187,16 @@ impl TransferEngine {
         let client = self.client.clone();
         let tx = self.tx.clone();
         let cancels = self.cancels.clone();
+        let in_flight = self.in_flight.clone();
+        let idle_notify = self.idle_notify.clone();
         let semaphore = self.upload_sem.clone();
         let state_dir = self.config.paths.upload_state_dir.clone();
+        in_flight.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
+            let _guard = InFlightGuard {
+                in_flight,
+                idle_notify,
+            };
             let callback: ProgressFn = {
                 let tx = tx.clone();
                 Arc::new(move |progress| {
@@ -181,7 +209,13 @@ impl TransferEngine {
                 permit = semaphore.acquire_owned() => permit.ok(),
             };
             let Some(_permit) = permit else {
-                finish_job(reporter, Err(anyhow::anyhow!("上传已取消")), &tx, id);
+                finish_job(
+                    reporter,
+                    Err(anyhow::anyhow!("上传已取消")),
+                    &cancel,
+                    &tx,
+                    id,
+                );
                 if let Ok(mut guard) = cancels.lock() {
                     guard.remove(&id);
                 }
@@ -244,7 +278,7 @@ impl TransferEngine {
                 Ok(())
             }
             .await;
-            finish_job(reporter, result, &tx, id);
+            finish_job(reporter, result, &cancel, &tx, id);
             if let Ok(mut guard) = cancels.lock() {
                 guard.remove(&id);
             }
@@ -270,6 +304,22 @@ impl TransferEngine {
         }
     }
 
+    /// Signal cancellation to all running tasks and wait for their final file
+    /// flushes / state checkpoints to complete before rebuilding or exiting.
+    pub async fn shutdown(&self) {
+        self.cancel_all();
+        let wait_idle = async {
+            loop {
+                let notified = self.idle_notify.notified();
+                if self.in_flight.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                notified.await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), wait_idle).await;
+    }
+
     pub fn active_count(&self) -> usize {
         self.cancels.lock().map(|guard| guard.len()).unwrap_or(0)
     }
@@ -281,9 +331,23 @@ impl TransferEngine {
     }
 }
 
+struct InFlightGuard {
+    in_flight: Arc<AtomicUsize>,
+    idle_notify: Arc<Notify>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.idle_notify.notify_waiters();
+        }
+    }
+}
+
 fn finish_job(
     reporter: ProgressReporter,
     result: Result<(), anyhow::Error>,
+    cancel: &CancellationToken,
     tx: &mpsc::UnboundedSender<TransferEvent>,
     id: u64,
 ) {
@@ -300,7 +364,7 @@ fn finish_job(
         }
         Err(err) => {
             let text = err.to_string();
-            let status = if text.contains("取消") {
+            let status = if cancel.is_cancelled() {
                 TransferStatus::Cancelled
             } else {
                 TransferStatus::Failed

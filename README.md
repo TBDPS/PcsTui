@@ -13,13 +13,14 @@
 
 ---
 
-## ✨ 主要特性（v0.2.0）
+## ✨ 主要特性（v0.3.0）
 
 - **双栏终端界面（TUI）**：本地与网盘同屏浏览、多选批量传输、序号快速跳转（`1`–`99`）、窄屏自适应布局、Yazi 集成；
-- **可靠断点传输**：大文件（≥64 MiB）默认 4 连接 4 MiB 闭合 Range 并行下载，支持 `.pcstui.part.state.json` 分片校验、自动续传与 `Content-MD5` 校验；分片上传支持秒传与断点续传；队列持久化至 `queue.json`；
-- **分享链接浏览、转存与下载（`S`）**：支持粘贴分享链接或整段分享口令，自动解析提取码与目录结构，支持仅转存到网盘（`t`）或转存并自动加入本地下载队列（`d`）；
+- **终端二维码扫码登录**：TUI 登录页与 CLI（`pcstui login --qr`）均支持高对比度终端二维码扫码登录，自动换取 `BDUSS` 与网盘域 `STOKEN`，同时保留完整 Cookie 粘贴与明文配置导入；
+- **可靠断点传输**：大文件（≥64 MiB）默认 4 连接 4 MiB 闭合 Range 并行下载，支持 `.pcstui.part.state.json` 分片校验、自动续传与 `Content-MD5` 校验；分片上传支持秒传、断点哈希缓存复用与实时流式进度；队列持久化至 `queue.json` 且失败任务重登/重启可恢复；
+- **分享链接浏览、转存与下载（`S`）**：支持粘贴分享链接或整段分享口令，自动解析提取码与目录结构，支持异步转存进度等待与仅转存到网盘（`t`）或转存并自动加入本地下载队列（`d`）；
 - **群组文件浏览、转存与下载（`G`）**：支持查看已加入的网盘群组、逐级浏览群内共享文件夹，支持批量转存到网盘（`t`）或转存并下载到本地（`d`）；
-- **单实例保护与便携配置**：基于系统内核建议锁防止并发写损坏状态；支持明文导入/导出与脱敏模板导出。
+- **单实例保护、独立日志与缓存维护**：基于系统内核建议锁防止并发写损坏状态；TUI 日志独立落盘至 `pcstui.log`（支持 `pcstui log` 查看与 `pcstui cache status/clean` 清理失效断点）；支持明文导入/导出与脱敏模板导出。
 
 ---
 
@@ -49,14 +50,17 @@
 
 ### 2. 登录与配置
 
-首次运行将直接进入 TUI 登录页：
-1. 在浏览器登录 `pan.baidu.com`，从开发者工具（F12 -> Network / Application）复制 Cookie；
-2. 在 `BDUSS` 输入框**粘贴完整 Cookie 字符串**（支持 Bracketed paste），程序会自动拆分 `BDUSS` 与 `STOKEN`；
-3. 回车完成在线核验后自动进入主界面。
+首次运行将直接进入 TUI 登录页，支持两种登录方式（按 `F2` / `Ctrl+T` 切换）：
+- **方式 A：终端二维码扫码登录（推荐）**：打开手机「百度」或「百度网盘」App 扫描终端内的高对比度二维码并确认，程序自动换取 `BDUSS` 与网盘域 `STOKEN` 并在线核验保存；
+- **方式 B：浏览器 Cookie / 导入已有配置**：
+  1. 在浏览器登录 `pan.baidu.com`，从开发者工具（F12 -> Network / Application）复制 Cookie；
+  2. 在 `BDUSS` 输入框**粘贴完整 Cookie 字符串**（支持 Bracketed paste，在扫码页直接粘贴也会自动切换），程序会自动拆分 `BDUSS`、`STOKEN` 与 `BAIDUID`；
+  3. 回车完成在线核验后自动进入主界面。
 
-也可以在命令行导入或登录：
+也可以在命令行扫码登录、传入 Cookie 或导入配置：
 ```bash
-pcstui login --cookie 'BDUSS=...; STOKEN=...'
+pcstui login --qr                                # 终端直接打印二维码扫码登录
+pcstui login --cookie 'BDUSS=...; STOKEN=...'    # 命令行传入 Cookie 登录
 # 或从已有明文配置导入：
 pcstui config import /path/to/pcstui.json
 ```
@@ -64,7 +68,7 @@ pcstui config import /path/to/pcstui.json
 ### 3. 日常使用与常用命令
 
 - **日常交互使用**：在终端输入 `pcstui`，或从桌面开始菜单启动 **PcsTui**；
-- **常用只读/脚本命令**：
+- **常用只读/脚本与维护命令**：
   ```bash
   pcstui doctor                                     # 检查配置、权限、账号与网络状态
   pcstui ls /                                       # 列出网盘根目录
@@ -72,6 +76,8 @@ pcstui config import /path/to/pcstui.json
   pcstui upload ./本地文件.pdf --dest /我的网盘     # 上传文件或目录
   pcstui share "https://pan.baidu.com/s/1xxx" --pwd abcd  # 命令行只读查看分享链接
   pcstui group [gid]                                # 命令行只读查看群组列表或群共享文件
+  pcstui log -n 100                                 # 查看 TUI/运行日志文件最后 100 行
+  pcstui cache status                               # 查看上传断点与临时文件占用（可用 clean 清理）
   ```
 
 ---

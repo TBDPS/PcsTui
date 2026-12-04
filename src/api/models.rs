@@ -315,7 +315,8 @@ pub fn sanitize_component(name: &str) -> String {
     let mut value: String = trimmed
         .chars()
         .map(|ch| match ch {
-            '/' | '\\' | '\0' => '_',
+            '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
             _ => ch,
         })
         .collect();
